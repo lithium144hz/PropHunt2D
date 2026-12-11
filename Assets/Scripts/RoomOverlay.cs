@@ -1,30 +1,33 @@
 using UnityEngine;
-using Photon.Pun;
 
 public class RoomOverlay : MonoBehaviour
 {
     private Animator animator;
+    private Collider2D roomCollider;
 
     private void Start()
     {
         animator = GetComponent<Animator>();
+        roomCollider = GetComponent<Collider2D>();
     }
 
-    private void OnTriggerEnter2D(Collider2D other)
+    private void Update()
     {
-        PhotonView pv = other.GetComponent<PhotonView>();
-        if (pv != null && pv.IsMine && animator != null)
+        if (animator == null || roomCollider == null)
         {
-            animator.SetBool("isInside", true);
+            return;
         }
-    }
 
-    private void OnTriggerExit2D(Collider2D other)
-    {
-        PhotonView pv = other.GetComponent<PhotonView>();
-        if (pv != null && pv.IsMine && animator != null)
+        Transform target = GameManager.SpectateTarget;
+        if (target == null && PlayerController.Local != null)
         {
-            animator.SetBool("isInside", false);
+            target = PlayerController.Local.transform;
+        }
+
+        if (target != null)
+        {
+            bool inside = roomCollider.OverlapPoint(target.position);
+            animator.SetBool("isInside", inside);
         }
     }
 }

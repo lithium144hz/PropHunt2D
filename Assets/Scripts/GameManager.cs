@@ -1,10 +1,14 @@
+using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.UI;
+using UnityEngine.SceneManagement;
 using TMPro;
 using Photon.Pun;
+using Unity.Cinemachine;
 
 public class GameManager : MonoBehaviourPunCallbacks
 {
+    public static Transform SpectateTarget;
+
     public GameObject rolePanel;
     public TextMeshProUGUI roleText;
 
@@ -15,21 +19,34 @@ public class GameManager : MonoBehaviourPunCallbacks
     public GameObject gameOverPanel;
     public TextMeshProUGUI winnerText;
 
-    public Button catchButton;
-    public TextMeshProUGUI catchButtonText;
+    public GameObject aimJoystick;
+    public GameObject moveJoystick;
+
+    public GameObject caughtPanel;
+    public GameObject spectatorPanel;
+    public TextMeshProUGUI spectatorNameText;
 
     public GameObject transformButton;
     public GameObject propSelectPanel;
     public GameObject minimap;
     public Transform[] spawnPoints;
 
+    public float pingStartTime = 35f;
+    public float pingInterval = 4.5f;
+    public float pingDuration = 2.5f;
+
     private float currentTimer;
     private bool timerRunning = false;
     private int currentPhase = 0;
-    private float catchCooldown = 0f;
+    private float pingTimer = 0f;
+    private int lastPingedViewId = -1;
+    private bool isSpectating = false;
+    private int spectateIndex = 0;
+    private List<PlayerController> spectateTargets = new List<PlayerController>();
 
     private void Start()
     {
+        SpectateTarget = null;
         PhotonNetwork.SendRate = 30;
         PhotonNetwork.SerializationRate = 30;
 
@@ -48,9 +65,9 @@ public class GameManager : MonoBehaviourPunCallbacks
             gameOverPanel.SetActive(false);
         }
 
-        if (catchButton != null)
+        if (aimJoystick != null)
         {
-            catchButton.gameObject.SetActive(false);
+            aimJoystick.SetActive(false);
         }
 
         if (transformButton != null)
@@ -63,8 +80,23 @@ public class GameManager : MonoBehaviourPunCallbacks
             propSelectPanel.SetActive(false);
         }
 
+        if (caughtPanel != null)
+        {
+            caughtPanel.SetActive(false);
+        }
+
+        if (spectatorPanel != null)
+        {
+            spectatorPanel.SetActive(false);
+        }
+
         if (PhotonNetwork.IsConnectedAndReady)
         {
+            ExitGames.Client.Photon.Hashtable props = new ExitGames.Client.Photon.Hashtable();
+            props["inLobby"] = false;
+            props["isReady"] = false;
+            PhotonNetwork.LocalPlayer.SetCustomProperties(props);
+
             Vector2 spawnPos = Vector2.zero;
             if (spawnPoints != null && spawnPoints.Length > 0)
             {
@@ -83,7 +115,7 @@ public class GameManager : MonoBehaviourPunCallbacks
 
             if (PhotonNetwork.IsMasterClient)
             {
-                Invoke("AssignRoles", 1f);
+                Invoke("AssignRoles", 1.5f);
             }
         }
     }
@@ -105,6 +137,16 @@ public class GameManager : MonoBehaviourPunCallbacks
                 timerText.text = string.Format("{0:00}:{1:00}", minutes, seconds);
             }
 
+            if (PhotonNetwork.IsMasterClient && currentPhase == 2 && currentTimer <= pingStartTime && currentTimer > 0)
+            {
+                pingTimer -= Time.deltaTime;
+                if (pingTimer <= 0f)
+                {
+                    PingRandomProp();
+                    pingTimer = pingInterval;
+                }
+            }
+
             if (PhotonNetwork.IsMasterClient && currentTimer <= 0)
             {
                 if (currentPhase == 1)
@@ -118,24 +160,11 @@ public class GameManager : MonoBehaviourPunCallbacks
             }
         }
 
-        if (catchCooldown > 0)
+        if (isSpectating && spectateTargets.Count > 0)
         {
-            catchCooldown -= Time.deltaTime;
-            if (catchButton != null)
+            if (spectateIndex >= spectateTargets.Count || spectateTargets[spectateIndex] == null || spectateTargets[spectateIndex].isCaught)
             {
-                catchButton.interactable = false;
-            }
-            if (catchButtonText != null)
-            {
-                catchButtonText.text = Mathf.CeilToInt(catchCooldown).ToString();
-            }
-        }
-        else if (catchButton != null && catchButton.gameObject.activeSelf)
-        {
-            catchButton.interactable = true;
-            if (catchButtonText != null)
-            {
-                catchButtonText.text = "CATCH";
+                FocusSpectateTarget();
             }
         }
     }
@@ -205,6 +234,11 @@ public class GameManager : MonoBehaviourPunCallbacks
             phaseText.text = "PROPS ARE HIDING...";
         }
 
+        if (aimJoystick != null)
+        {
+            aimJoystick.SetActive(false);
+        }
+
         if (PlayerController.Local != null)
         {
             PlayerController.Local.canMove = !PlayerController.Local.isHunter;
@@ -221,6 +255,8 @@ public class GameManager : MonoBehaviourPunCallbacks
     {
         currentPhase = 2;
         currentTimer = 120f;
+        pingTimer = 0f;
+        lastPingedViewId = -1;
 
         if (phaseText != null)
         {
@@ -231,32 +267,57 @@ public class GameManager : MonoBehaviourPunCallbacks
         {
             PlayerController.Local.canMove = true;
 
-            if (PlayerController.Local.isHunter && catchButton != null)
+            if (PlayerController.Local.isHunter && aimJoystick != null)
             {
-                catchButton.gameObject.SetActive(true);
+                aimJoystick.SetActive(true);
             }
         }
     }
 
-    public void OnClickCatch()
+    private void PingRandomProp()
     {
-        if (catchCooldown > 0 || PlayerController.Local == null || !PlayerController.Local.isHunter)
-        {
-            return;
-        }
-
-        catchCooldown = 5f;
-
         PlayerController[] players = FindObjectsByType<PlayerController>(FindObjectsSortMode.None);
+        List<PlayerController> aliveProps = new List<PlayerController>();
+
         for (int i = 0; i < players.Length; i++)
         {
             if (!players[i].isHunter && !players[i].isCaught)
             {
-                float distance = Vector2.Distance(PlayerController.Local.transform.position, players[i].transform.position);
-                if (distance <= 2.2f)
-                {
-                    players[i].photonView.RPC("RpcGetCaught", RpcTarget.AllBuffered);
-                }
+                aliveProps.Add(players[i]);
+            }
+        }
+
+        if (aliveProps.Count == 0)
+        {
+            return;
+        }
+
+        int randomIndex = Random.Range(0, aliveProps.Count);
+        if (aliveProps.Count > 1 && aliveProps[randomIndex].photonView.ViewID == lastPingedViewId)
+        {
+            randomIndex = (randomIndex + 1) % aliveProps.Count;
+        }
+
+        PlayerController chosen = aliveProps[randomIndex];
+        lastPingedViewId = chosen.photonView.ViewID;
+        Vector2 pos = chosen.transform.position;
+        photonView.RPC("RpcPingProp", RpcTarget.All, pos.x, pos.y);
+    }
+
+    [PunRPC]
+    public void RpcPingProp(float x, float y)
+    {
+        if (PlayerController.Local == null || !PlayerController.Local.isHunter)
+        {
+            return;
+        }
+
+        if (minimap != null)
+        {
+            Minimap minimapScript = minimap.GetComponentInChildren<Minimap>();
+            if (minimapScript != null)
+            {
+                minimapScript.ShowPropPing(new Vector2(x, y), pingDuration);
             }
         }
     }
@@ -301,20 +362,157 @@ public class GameManager : MonoBehaviourPunCallbacks
         }
     }
 
+    public void ShowCaughtScreen()
+    {
+        if (transformButton != null)
+        {
+            transformButton.SetActive(false);
+        }
+
+        if (propSelectPanel != null)
+        {
+            propSelectPanel.SetActive(false);
+        }
+
+        if (moveJoystick != null)
+        {
+            moveJoystick.SetActive(false);
+        }
+
+        if (caughtPanel != null)
+        {
+            caughtPanel.SetActive(true);
+        }
+    }
+
+    public void OnClickSpectate()
+    {
+        if (caughtPanel != null)
+        {
+            caughtPanel.SetActive(false);
+        }
+
+        StartSpectating();
+    }
+
+    public void StartSpectating()
+    {
+        isSpectating = true;
+
+        if (transformButton != null)
+        {
+            transformButton.SetActive(false);
+        }
+
+        if (propSelectPanel != null)
+        {
+            propSelectPanel.SetActive(false);
+        }
+
+        if (moveJoystick != null)
+        {
+            moveJoystick.SetActive(false);
+        }
+
+        if (spectatorPanel != null)
+        {
+            spectatorPanel.SetActive(true);
+        }
+
+        spectateIndex = 0;
+        FocusSpectateTarget();
+    }
+
+    private void RefreshSpectateTargets()
+    {
+        spectateTargets.Clear();
+        PlayerController[] players = FindObjectsByType<PlayerController>(FindObjectsSortMode.None);
+
+        for (int i = 0; i < players.Length; i++)
+        {
+            if (!players[i].isCaught)
+            {
+                spectateTargets.Add(players[i]);
+            }
+        }
+    }
+
+    private void FocusSpectateTarget()
+    {
+        RefreshSpectateTargets();
+
+        if (spectateTargets.Count == 0)
+        {
+            return;
+        }
+
+        if (spectateIndex >= spectateTargets.Count)
+        {
+            spectateIndex = 0;
+        }
+        else if (spectateIndex < 0)
+        {
+            spectateIndex = spectateTargets.Count - 1;
+        }
+
+        PlayerController target = spectateTargets[spectateIndex];
+        SpectateTarget = target.transform;
+        CinemachineCamera vcam = FindFirstObjectByType<CinemachineCamera>();
+        if (vcam != null)
+        {
+            vcam.Follow = target.transform;
+        }
+
+        if (spectatorNameText != null && target.photonView.Owner != null)
+        {
+            string roleLabel = target.isHunter ? "Hunter" : "Prop";
+            spectatorNameText.text = target.photonView.Owner.NickName + " (" + roleLabel + ")";
+        }
+    }
+
+    public void OnClickSpectateNext()
+    {
+        spectateIndex++;
+        FocusSpectateTarget();
+    }
+
+    public void OnClickSpectatePrev()
+    {
+        spectateIndex--;
+        FocusSpectateTarget();
+    }
+
     [PunRPC]
     public void RpcGameOver(string winner)
     {
         timerRunning = false;
+        isSpectating = false;
+        SpectateTarget = null;
         currentPhase = 3;
+
+        if (caughtPanel != null)
+        {
+            caughtPanel.SetActive(false);
+        }
+
+        if (spectatorPanel != null)
+        {
+            spectatorPanel.SetActive(false);
+        }
+
+        if (moveJoystick != null)
+        {
+            moveJoystick.SetActive(false);
+        }
 
         if (topBar != null)
         {
             topBar.SetActive(false);
         }
 
-        if (catchButton != null)
+        if (aimJoystick != null)
         {
-            catchButton.gameObject.SetActive(false);
+            aimJoystick.SetActive(false);
         }
 
         if (transformButton != null)
@@ -346,6 +544,26 @@ public class GameManager : MonoBehaviourPunCallbacks
         {
             PlayerController.Local.canMove = false;
         }
+
+        if (PhotonNetwork.IsMasterClient && PhotonNetwork.CurrentRoom != null)
+        {
+            ExitGames.Client.Photon.Hashtable props = new ExitGames.Client.Photon.Hashtable();
+            props["curScn"] = null;
+            PhotonNetwork.CurrentRoom.SetCustomProperties(props);
+        }
+    }
+
+    public void OnClickPlayAgain()
+    {
+        PhotonNetwork.AutomaticallySyncScene = false;
+
+        if (PhotonNetwork.IsMasterClient && PhotonNetwork.CurrentRoom != null)
+        {
+            PhotonNetwork.CurrentRoom.IsOpen = true;
+        }
+
+        PhotonNetwork.IsMessageQueueRunning = true;
+        SceneManager.LoadScene("LobbyScene");
     }
 
     public void OnClickReturnToLobby()

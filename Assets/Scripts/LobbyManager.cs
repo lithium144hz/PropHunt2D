@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEngine.SceneManagement;
 using TMPro;
 using Photon.Pun;
 using Photon.Realtime;
@@ -22,15 +23,40 @@ public class LobbyManager : MonoBehaviourPunCallbacks
     public TextMeshProUGUI playerCountText;
     public Button startGameButton;
 
+    private bool localReady = false;
+    private bool matchStarting = false;
+
     private void Start()
     {
-        PhotonNetwork.AutomaticallySyncScene = true;
-        PhotonNetwork.ConnectUsingSettings();
+        PhotonNetwork.AutomaticallySyncScene = false;
+
+        if (nicknameInput != null && nicknameInput.text == "Enter your name...")
+        {
+            nicknameInput.text = "";
+        }
+
+        if (PhotonNetwork.InRoom)
+        {
+            ShowRoomPanel();
+        }
+        else if (!PhotonNetwork.IsConnected)
+        {
+            PhotonNetwork.ConnectUsingSettings();
+        }
+        else if (!PhotonNetwork.InLobby)
+        {
+            PhotonNetwork.JoinLobby();
+        }
     }
 
     public override void OnConnectedToMaster()
     {
         PhotonNetwork.JoinLobby();
+    }
+
+    public override void OnDisconnected(DisconnectCause cause)
+    {
+        PhotonNetwork.ConnectUsingSettings();
     }
 
     public void OnClickQuickPlay()
@@ -92,35 +118,146 @@ public class LobbyManager : MonoBehaviourPunCallbacks
 
     public override void OnJoinedRoom()
     {
+        ShowRoomPanel();
+    }
+
+    private void ShowRoomPanel()
+    {
         lobbyBrowserPanel.SetActive(true);
         browserContent.SetActive(false);
         roomContent.SetActive(true);
 
-        roomTitleText.text = "\"" + PhotonNetwork.CurrentRoom.Name + "\"";
-        playerCountText.text = PhotonNetwork.CurrentRoom.PlayerCount + " / " + PhotonNetwork.CurrentRoom.MaxPlayers;
+        localReady = false;
+        matchStarting = false;
 
-        if (PhotonNetwork.IsMasterClient)
+        ExitGames.Client.Photon.Hashtable props = new ExitGames.Client.Photon.Hashtable();
+        props["inLobby"] = true;
+        props["isReady"] = false;
+        PhotonNetwork.LocalPlayer.SetCustomProperties(props);
+
+        roomTitleText.text = "\"" + PhotonNetwork.CurrentRoom.Name + "\"";
+
+        if (startGameButton != null)
         {
             startGameButton.gameObject.SetActive(true);
         }
-        else
+
+        UpdateRoomState();
+    }
+
+    private bool IsPlayerInLobby(Player p)
+    {
+        if (p.IsLocal)
         {
-            startGameButton.gameObject.SetActive(false);
+            return true;
         }
+        return p.CustomProperties.ContainsKey("inLobby") && (bool)p.CustomProperties["inLobby"];
+    }
+
+    private bool IsPlayerReady(Player p)
+    {
+        return p.CustomProperties.ContainsKey("isReady") && (bool)p.CustomProperties["isReady"];
+    }
+
+    private void UpdateRoomState()
+    {
+        if (PhotonNetwork.CurrentRoom == null || matchStarting)
+        {
+            return;
+        }
+
+        int inLobbyCount = 0;
+        int readyCount = 0;
+        Player[] players = PhotonNetwork.PlayerList;
+
+        for (int i = 0; i < players.Length; i++)
+        {
+            if (IsPlayerInLobby(players[i]))
+            {
+                inLobbyCount++;
+                if (IsPlayerReady(players[i]))
+                {
+                    readyCount++;
+                }
+            }
+        }
+
+        playerCountText.text = inLobbyCount + " / " + PhotonNetwork.CurrentRoom.MaxPlayers;
+
+        if (startGameButton != null)
+        {
+            TextMeshProUGUI btnText = startGameButton.GetComponentInChildren<TextMeshProUGUI>();
+            if (btnText != null)
+            {
+                if (localReady)
+                {
+                    btnText.text = "READY (" + readyCount + "/" + inLobbyCount + ")";
+                }
+                else
+                {
+                    btnText.text = "VOTE START (" + readyCount + "/" + inLobbyCount + ")";
+                }
+            }
+        }
+
+        bool fullRoom = inLobbyCount >= PhotonNetwork.CurrentRoom.MaxPlayers;
+        bool allVoted = inLobbyCount >= 2 && readyCount == inLobbyCount;
+
+        if (fullRoom || allVoted)
+        {
+            StartMatch(players);
+        }
+    }
+
+    private void StartMatch(Player[] players)
+    {
+        matchStarting = true;
+
+        Player master = PhotonNetwork.MasterClient;
+        if (master == null || !IsPlayerInLobby(master))
+        {
+            Player firstInLobby = null;
+            for (int i = 0; i < players.Length; i++)
+            {
+                if (IsPlayerInLobby(players[i]))
+                {
+                    if (firstInLobby == null || players[i].ActorNumber < firstInLobby.ActorNumber)
+                    {
+                        firstInLobby = players[i];
+                    }
+                }
+            }
+
+            if (firstInLobby != null && firstInLobby.IsLocal)
+            {
+                PhotonNetwork.SetMasterClient(PhotonNetwork.LocalPlayer);
+            }
+        }
+
+        if (PhotonNetwork.IsMasterClient)
+        {
+            PhotonNetwork.CurrentRoom.IsOpen = false;
+            PhotonNetwork.RemoveBufferedRPCs();
+        }
+
+        SceneManager.LoadScene("GameScene");
     }
 
     public override void OnPlayerEnteredRoom(Player newPlayer)
     {
-        playerCountText.text = PhotonNetwork.CurrentRoom.PlayerCount + " / " + PhotonNetwork.CurrentRoom.MaxPlayers;
+        UpdateRoomState();
     }
 
     public override void OnPlayerLeftRoom(Player otherPlayer)
     {
-        playerCountText.text = PhotonNetwork.CurrentRoom.PlayerCount + " / " + PhotonNetwork.CurrentRoom.MaxPlayers;
+        UpdateRoomState();
+    }
 
-        if (PhotonNetwork.IsMasterClient)
+    public override void OnPlayerPropertiesUpdate(Player targetPlayer, ExitGames.Client.Photon.Hashtable changedProps)
+    {
+        if (changedProps.ContainsKey("inLobby") || changedProps.ContainsKey("isReady"))
         {
-            startGameButton.gameObject.SetActive(true);
+            UpdateRoomState();
         }
     }
 
@@ -131,22 +268,30 @@ public class LobbyManager : MonoBehaviourPunCallbacks
 
     public override void OnLeftRoom()
     {
+        localReady = false;
+        matchStarting = false;
         roomContent.SetActive(false);
         browserContent.SetActive(true);
     }
 
     public void OnClickStartGame()
     {
-        if (PhotonNetwork.IsMasterClient)
+        if (matchStarting)
         {
-            PhotonNetwork.LoadLevel("GameScene");
+            return;
         }
+
+        localReady = !localReady;
+
+        ExitGames.Client.Photon.Hashtable props = new ExitGames.Client.Photon.Hashtable();
+        props["isReady"] = localReady;
+        PhotonNetwork.LocalPlayer.SetCustomProperties(props);
     }
 
     private void SetNickname()
     {
-        string nick = nicknameInput.text;
-        if (nick == "")
+        string nick = nicknameInput.text.Trim().Replace("\u200B", "");
+        if (nick == "" || nick == "Enter your name...")
         {
             nick = "Player" + Random.Range(100, 999);
         }

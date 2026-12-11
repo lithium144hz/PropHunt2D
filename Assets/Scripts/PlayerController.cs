@@ -1,4 +1,5 @@
 using UnityEngine;
+using TMPro;
 using Photon.Pun;
 using Unity.Cinemachine;
 
@@ -15,11 +16,17 @@ public class PlayerController : MonoBehaviourPun
     public GameObject flashlight;
     public GameObject backpackLight;
     public GameObject ghostAura;
+    public GameObject aimCone;
+    public TMP_Text nameText;
+    public float catchRange = 3.5f;
+    public float coneAngle = 75f;
+    private bool aimSubscribed = false;
     private Joystick joystick;
     private SpriteRenderer sr;
     private Animator animator;
     private bool isTransformed = false;
     private Vector3 lastPos;
+    private float moveHoldTimer = 0f;
 
     private void Start()
     {
@@ -38,6 +45,12 @@ public class PlayerController : MonoBehaviourPun
             rb = GetComponent<Rigidbody2D>();
         }
 
+        if (nameText != null && photonView.Owner != null)
+        {
+            nameText.text = photonView.Owner.NickName;
+        }
+        UpdateNameVisibility();
+
         if (photonView.IsMine)
         {
             Local = this;
@@ -48,11 +61,32 @@ public class PlayerController : MonoBehaviourPun
             {
                 vcam.Follow = transform;
             }
+
+            if (aimCone == null)
+            {
+                Transform coneChild = transform.Find("AimCone");
+                if (coneChild != null)
+                {
+                    aimCone = coneChild.gameObject;
+                }
+            }
+
+            if (aimCone != null)
+            {
+                aimCone.SetActive(false);
+            }
+
+            SubscribeAimJoystick();
         }
     }
 
     private void OnDestroy()
     {
+        if (photonView.IsMine)
+        {
+            UnsubscribeAimJoystick();
+        }
+
         if (Local == this)
         {
             Local = null;
@@ -123,8 +157,14 @@ public class PlayerController : MonoBehaviourPun
         else
         {
             float deltaX = transform.position.x - lastPos.x;
-            if ((transform.position - lastPos).sqrMagnitude > 0.0001f)
+            if ((transform.position - lastPos).sqrMagnitude > 0.00001f)
             {
+                moveHoldTimer = 0.12f;
+            }
+
+            if (moveHoldTimer > 0f)
+            {
+                moveHoldTimer -= Time.deltaTime;
                 isMoving = true;
             }
 
@@ -178,9 +218,12 @@ public class PlayerController : MonoBehaviourPun
             {
                 gm.ShowRoleScreen(isHunter);
             }
+
+            SubscribeAimJoystick();
         }
 
         UpdateLights();
+        UpdateNameVisibility();
     }
 
     [PunRPC]
@@ -194,6 +237,7 @@ public class PlayerController : MonoBehaviourPun
                 animator.enabled = true;
             }
             UpdateLights();
+            UpdateNameVisibility();
             return;
         }
 
@@ -210,6 +254,7 @@ public class PlayerController : MonoBehaviourPun
             }
             isTransformed = true;
             UpdateLights();
+            UpdateNameVisibility();
         }
     }
 
@@ -232,10 +277,26 @@ public class PlayerController : MonoBehaviourPun
 
         if (sr != null)
         {
-            sr.color = new Color(sr.color.r, sr.color.g, sr.color.b, 0.3f);
+            sr.enabled = false;
+        }
+
+        Collider2D col = GetComponent<Collider2D>();
+        if (col != null)
+        {
+            col.enabled = false;
         }
 
         UpdateLights();
+        UpdateNameVisibility();
+
+        if (photonView.IsMine)
+        {
+            GameManager gm = FindFirstObjectByType<GameManager>();
+            if (gm != null)
+            {
+                gm.ShowCaughtScreen();
+            }
+        }
 
         if (PhotonNetwork.IsMasterClient)
         {
@@ -244,6 +305,14 @@ public class PlayerController : MonoBehaviourPun
             {
                 gm.CheckAllPropsCaught();
             }
+        }
+    }
+
+    private void UpdateNameVisibility()
+    {
+        if (nameText != null)
+        {
+            nameText.gameObject.SetActive(!isTransformed && !isCaught);
         }
     }
 
@@ -286,6 +355,107 @@ public class PlayerController : MonoBehaviourPun
                 {
                     float angle = Mathf.Atan2(dir.y, dir.x) * Mathf.Rad2Deg - 90f;
                     flashlight.transform.rotation = Quaternion.Euler(0f, 0f, angle);
+                }
+            }
+        }
+    }
+
+    public void SubscribeAimJoystick()
+    {
+        if (aimSubscribed || AimJoystick.Instance == null)
+        {
+            return;
+        }
+
+        AimJoystick.Instance.OnAim += HandleAim;
+        AimJoystick.Instance.OnCancelAim += HandleCancelAim;
+        AimJoystick.Instance.OnReleaseAttack += HandleAttack;
+        aimSubscribed = true;
+    }
+
+    public void UnsubscribeAimJoystick()
+    {
+        if (!aimSubscribed || AimJoystick.Instance == null)
+        {
+            return;
+        }
+
+        AimJoystick.Instance.OnAim -= HandleAim;
+        AimJoystick.Instance.OnCancelAim -= HandleCancelAim;
+        AimJoystick.Instance.OnReleaseAttack -= HandleAttack;
+        aimSubscribed = false;
+    }
+
+    private void HandleAim(Vector2 dir)
+    {
+        if (!isHunter || isCaught || !canMove)
+        {
+            return;
+        }
+
+        if (aimCone != null)
+        {
+            if (!aimCone.activeSelf)
+            {
+                aimCone.SetActive(true);
+            }
+
+            float angle = Mathf.Atan2(dir.y, dir.x) * Mathf.Rad2Deg - 90f;
+            aimCone.transform.rotation = Quaternion.Euler(0f, 0f, angle);
+        }
+
+        if (flashlight != null)
+        {
+            float angle = Mathf.Atan2(dir.y, dir.x) * Mathf.Rad2Deg - 90f;
+            flashlight.transform.rotation = Quaternion.Euler(0f, 0f, angle);
+        }
+    }
+
+    private void HandleCancelAim()
+    {
+        if (aimCone != null && aimCone.activeSelf)
+        {
+            aimCone.SetActive(false);
+        }
+    }
+
+    private void HandleAttack(Vector2 dir)
+    {
+        if (!isHunter || isCaught || !canMove)
+        {
+            return;
+        }
+
+        if (aimCone != null)
+        {
+            aimCone.SetActive(false);
+        }
+
+        if (AimJoystick.Instance != null)
+        {
+            AimJoystick.Instance.StartCooldown();
+        }
+
+        ExecuteConeCatch(dir);
+    }
+
+    public void ExecuteConeCatch(Vector2 dir)
+    {
+        float halfAngle = coneAngle * 0.5f;
+
+        PlayerController[] players = FindObjectsByType<PlayerController>(FindObjectsSortMode.None);
+        for (int i = 0; i < players.Length; i++)
+        {
+            if (!players[i].isHunter && !players[i].isCaught)
+            {
+                Vector2 toProp = (Vector2)players[i].transform.position - (Vector2)transform.position;
+                if (toProp.magnitude <= catchRange)
+                {
+                    float angle = Vector2.Angle(dir, toProp);
+                    if (angle <= halfAngle)
+                    {
+                        players[i].photonView.RPC("RpcGetCaught", RpcTarget.AllBuffered);
+                    }
                 }
             }
         }
